@@ -1,0 +1,358 @@
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from sklearn.ensemble import RandomForestRegressor
+from statsmodels.nonparametric.smoothers_lowess import lowess
+from scipy.interpolate import griddata
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
+import shap
+
+# ======================
+# 1. Load data
+# ======================
+
+path = r"C:\Users\Loste\Desktop\SCI LIST\SCI\metro_data\data.xlsx"
+df = pd.read_excel(path)
+
+BC = df["BC"].values
+CA = df["CA"].values
+y = df["R1"].values
+X = df[["BC", "CA"]]
+
+# ======================
+# 2. Random Forest + SHAP interaction
+# ======================
+
+rf = RandomForestRegressor(
+    n_estimators=500,
+    max_depth=15,
+    min_samples_leaf=3,
+    random_state=42
+)
+
+rf.fit(X, y)
+
+explainer = shap.TreeExplainer(rf)
+interaction = explainer.shap_interaction_values(X)
+
+Z = interaction[:, 0, 1]  # pure interaction effect between BC and CA
+
+# ======================
+# 3. LOWESS smoothing + threshold detection
+# ======================
+
+lowess_CA = lowess(Z, CA, frac=0.3, return_sorted=True)
+lowess_BC = lowess(Z, BC, frac=0.3, return_sorted=True)
+
+ca_x = lowess_CA[:, 0]
+ca_z = lowess_CA[:, 1]
+
+bc_y = lowess_BC[:, 0]
+bc_z = lowess_BC[:, 1]
+
+
+def find_thresholds(curve):
+    """Find points where LOWESS curve crosses zero"""
+    thresholds = []
+    for i in range(len(curve) - 1):
+
+        y1 = curve[i, 1]
+        y2 = curve[i + 1, 1]
+
+        if y1 * y2 <= 0:
+
+            x1 = curve[i, 0]
+            x2 = curve[i + 1, 0]
+
+            root = x1 + (0 - y1) * (x2 - x1) / (y2 - y1)
+
+            thresholds.append(root)
+
+    return thresholds
+
+
+CA_thrs = find_thresholds(lowess_CA)
+BC_thrs = find_thresholds(lowess_BC)
+
+# ======================
+# 4. Interpolation grid
+# ======================
+
+grid_x, grid_y = np.meshgrid(
+    np.linspace(0, CA.max(), 150),
+    np.linspace(0, BC.max(), 150)
+)
+
+grid_z = griddata((CA, BC), Z, (grid_x, grid_y), method="cubic")
+
+# ======================
+# 5. Extract interaction boundary (Z = 0 contour)
+# ======================
+
+fig_temp = plt.figure()
+ax_temp = fig_temp.add_subplot(111)
+
+cs = ax_temp.contour(grid_x, grid_y, grid_z, levels=[0])
+
+boundary_points = []
+
+for seg in cs.allsegs[0]:
+    if len(seg) > 5:
+        boundary_points.append(seg)
+
+plt.close(fig_temp)
+
+# ======================
+# 6. Median values
+# ======================
+
+ca_median = np.median(CA)
+bc_median = np.median(BC)
+
+# ======================
+# 7. Main visualization
+# ======================
+
+fig = plt.figure(figsize=(12, 9))
+ax = fig.add_subplot(111, projection="3d")
+
+ax.set_xlim(0, CA.max())
+ax.set_ylim(BC.max(), 0)
+ax.set_zlim(Z.min(), Z.max())
+
+ax.set_xlabel("CA (Commercial Activity Index)", fontsize=12, labelpad=10)
+ax.set_ylabel("BC (Built-up Density)", fontsize=12, labelpad=10)
+ax.set_zlabel("SHAP Interaction Value", fontsize=12, labelpad=10)
+
+# 7.1 Scatter points
+scatter = ax.scatter(
+    CA, BC, Z,
+    c=y,
+    cmap="viridis",
+    s=20,
+    alpha=0.7,
+    edgecolors='white',
+    linewidth=0.3
+)
+
+# 7.2 Z = 0 reference plane
+plane_x, plane_y = np.meshgrid(
+    np.linspace(0, CA.max(), 20),
+    np.linspace(0, BC.max(), 20)
+)
+
+ax.plot_surface(
+    plane_x,
+    plane_y,
+    np.zeros_like(plane_x),
+    color="gray",
+    alpha=0.05,
+    linewidth=0
+)
+
+# 7.3 Axis intersection lines
+ax.plot(
+    np.linspace(0, CA.max(), 100),
+    np.zeros(100),
+    np.zeros(100),
+    color="black",
+    linestyle="--",
+    linewidth=1,
+    alpha=0.4
+)
+
+ax.plot(
+    np.zeros(100),
+    np.linspace(0, BC.max(), 100),
+    np.zeros(100),
+    color="black",
+    linestyle="--",
+    linewidth=1,
+    alpha=0.4
+)
+
+# 7.4 LOWESS surface
+ax.plot_surface(
+    grid_x,
+    grid_y,
+    grid_z,
+    color="#4E79A7",
+    alpha=0.03,
+    linewidth=0
+)
+
+# 7.5 LOWESS curves
+ax.plot(
+    ca_x,
+    np.zeros_like(ca_x),
+    ca_z,
+    color="#D55E00",
+    linewidth=2,
+    label="LOWESS (CA main effect)"
+)
+
+ax.plot(
+    np.zeros_like(bc_y),
+    bc_y,
+    bc_z,
+    color="#0072B2",
+    linewidth=2,
+    label="LOWESS (BC main effect)"
+)
+
+# 7.6 Threshold lines
+z_bottom = ax.get_zlim()[0]
+
+for t in CA_thrs:
+
+    ax.plot(
+        [t, t],
+        [0, 0],
+        [0, z_bottom],
+        color="black",
+        linestyle="--",
+        linewidth=1.5,
+        alpha=0.8
+    )
+
+    ax.text(
+        t,
+        0,
+        z_bottom,
+        f"{t:.2f}",
+        fontsize=9,
+        ha='center',
+        va='top',
+        color="black",
+        weight='bold'
+    )
+
+for t in BC_thrs:
+
+    ax.plot(
+        [0, 0],
+        [t, t],
+        [0, z_bottom],
+        color="black",
+        linestyle="--",
+        linewidth=1.5,
+        alpha=0.8
+    )
+
+    ax.text(
+        0,
+        t,
+        z_bottom,
+        f"{t:.2f}",
+        fontsize=9,
+        ha='right',
+        va='center',
+        color="black",
+        weight='bold'
+    )
+
+# 7.7 Interaction boundary projection
+
+for i, seg in enumerate(boundary_points):
+
+    ax.plot(
+        seg[:, 0],
+        seg[:, 1],
+        np.full(len(seg), z_bottom),
+        color="#2ca02c",
+        linewidth=1.5,
+        alpha=0.9,
+        label="Interaction boundary (Z=0)" if i == 0 else ""
+    )
+
+# 7.8 Median cross lines
+
+ax.plot(
+    [ca_median, ca_median],
+    [0, BC.max()],
+    [z_bottom, z_bottom],
+    color="black",
+    linewidth=2,
+    alpha=0.9,
+    linestyle="-"
+)
+
+ax.plot(
+    [0, CA.max()],
+    [bc_median, bc_median],
+    [z_bottom, z_bottom],
+    color="black",
+    linewidth=2,
+    alpha=0.9,
+    linestyle="-"
+)
+
+# Median labels
+
+ax.text(
+    ca_median,
+    BC.max() * 0.05,
+    z_bottom,
+    f"CA median={ca_median:.2f}",
+    fontsize=10,
+    color="black",
+    ha='center',
+    va='bottom'
+)
+
+ax.text(
+    CA.max() * 0.05,
+    bc_median,
+    z_bottom,
+    f"BC median={bc_median:.2f}",
+    fontsize=10,
+    color="black",
+    ha='left',
+    va='center'
+)
+
+# Colorbar
+
+cbar = fig.colorbar(scatter, ax=ax, shrink=0.6, pad=0.1)
+cbar.set_label("Station Ridership (passengers/day)", fontsize=11)
+
+# ======================
+# 8. Legend
+# ======================
+
+legend_elements = [
+
+    Line2D(
+        [0],
+        [0],
+        marker='o',
+        color='w',
+        markerfacecolor='gray',
+        markersize=8,
+        label="Metro stations",
+        markeredgecolor='white'
+    ),
+
+    Line2D([0], [0], color="#D55E00", lw=2, label="CA main effect (LOWESS)"),
+    Line2D([0], [0], color="#0072B2", lw=2, label="BC main effect (LOWESS)"),
+
+    Patch(facecolor="#4E79A7", alpha=0.2, label="Interaction surface"),
+
+    Line2D([0], [0], color="#2ca02c", lw=1.5, label="Z=0 interaction boundary"),
+
+    Line2D([0], [0], color="black", lw=2, linestyle="-", label="Median split lines"),
+
+    Line2D([0], [0], color="black", lw=1.5, linestyle="--", label="Threshold lines"),
+]
+
+ax.legend(
+    handles=legend_elements,
+    loc="upper left",
+    bbox_to_anchor=(-0.45, 1.0),
+    frameon=True,
+    fontsize=9
+)
+
+plt.tight_layout()
+plt.show()
